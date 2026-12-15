@@ -44,7 +44,7 @@ input[type=range]{width:100%;accent-color:var(--go);height:32px}
 
 /* Tela de gravação */
 #stage{position:fixed;inset:0;background:#000;overflow:hidden}
-#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;transform:scaleX(-1)}
 #nocam{position:absolute;inset:0;display:grid;place-items:center;color:#555;font-size:15px;padding:24px;text-align:center}
 #prompt{position:absolute;left:0;right:0;top:0;padding-top:env(safe-area-inset-top);background:rgba(0,0,0,var(--shade,.55));overflow:hidden;touch-action:none}
 #scroller{height:100%;overflow:hidden;position:relative}
@@ -66,6 +66,7 @@ input[type=range]{width:100%;accent-color:var(--go);height:32px}
 #status span{background:rgba(0,0,0,.6);border-radius:8px;padding:3px 10px}
 #timer.live{background:var(--acc)!important}
 #mic.live{background:#1f6f3a!important}
+#heard{max-width:60vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#cfd}
 #count{position:absolute;inset:0;display:grid;place-items:center;font-size:140px;font-weight:700;color:#fff;text-shadow:0 4px 20px #000;pointer-events:none}
 
 /* Resultado */
@@ -127,7 +128,7 @@ input[type=range]{width:100%;accent-color:var(--go);height:32px}
     <div id="guide"></div>
     <div id="paused" class="hide">pausado · toque para seguir</div>
   </div>
-  <div id="status"><span id="timer">00:00</span><span id="mic" class="hide">ouvindo</span></div>
+  <div id="status"><span id="timer">00:00</span><span id="mic" class="hide">ouvindo</span><span id="heard" class="hide"></span><span id="res" class="hide"></span></div>
   <div id="count" class="hide"></div>
   <div id="hud">
     <div class="side">
@@ -308,17 +309,35 @@ function startVoice(){
     for(let i = e.resultIndex; i < e.results.length; i++) txt += ' ' + e.results[i][0].transcript;
     const got = txt.split(/\s+/).map(norm).filter(Boolean);
     if(!got.length) return;
+    errs = 0;
+    $('heard').textContent = txt.trim().split(/\s+/).slice(-5).join(' ');
+    $('heard').classList.remove('hide');
     follow(got.slice(-8));
   };
-  rec.onstart = () => $('mic').classList.add('live');
-  rec.onerror = e => { if(e.error === 'not-allowed' || e.error === 'service-not-allowed'){ recOn = false; voiceFail(); } };
-  rec.onend = () => { $('mic').classList.remove('live'); if(recOn) setTimeout(() => { try{ rec.start() }catch(e){} }, 150); };
-  $('mic').classList.remove('hide');
-  try{ rec.start() }catch(e){ recOn = false; voiceFail(); }
+  rec.onstart = () => { $('mic').classList.add('live'); $('mic').textContent = 'ouvindo'; };
+  rec.onerror = e => {
+    errs++;
+    $('mic').textContent = 'voz: ' + e.error;
+    if(e.error === 'not-allowed' || e.error === 'service-not-allowed' || errs > 6){ recOn = false; voiceFail(e.error); }
+    else if(e.error === 'audio-capture' && useTrack){ useTrack = false; }
+  };
+  rec.onend = () => { $('mic').classList.remove('live'); if(recOn) setTimeout(go, 250); };
+  $('mic').classList.remove('hide'); $('mic').textContent = 'ligando a voz…';
+  errs = 0; go();
+}
+let useTrack = true, errs = 0;
+function go(){
+  if(!recOn) return;
+  // Chrome novo aceita a faixa de áudio da câmera, assim gravação e voz usam o mesmo microfone
+  const tr = stream && stream.getAudioTracks()[0];
+  if(useTrack && tr && tr.readyState === 'live'){
+    try{ rec.start(tr); return; }catch(e){ useTrack = false; }
+  }
+  try{ rec.start() }catch(e){ if(e.name !== 'InvalidStateError'){ recOn = false; voiceFail(e.name); } }
 }
 function stopVoice(){ recOn = false; if(rec){ try{ rec.stop() }catch(e){} } $('mic').classList.remove('live'); }
-function voiceFail(){
-  $('mic').textContent = 'sem voz · velocidade fixa';
+function voiceFail(why){
+  $('mic').textContent = 'voz indisponível' + (why ? ' (' + why + ')' : '') + ' · velocidade fixa';
   $('mic').classList.remove('hide');
   cfg.mode = 'speed'; mark();
 }
@@ -349,15 +368,35 @@ function follow(tail){
 async function openCam(){
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
   const h = +cfg.quality, w = Math.round(h * 16 / 9);
-  try{
-    return await navigator.mediaDevices.getUserMedia({
-      video: {facingMode: 'user', width: {ideal: h}, height: {ideal: w}, frameRate: {ideal: 30}},
-      audio: {echoCancellation: true, noiseSuppression: true}
-    });
-  }catch(e){
-    try{ return await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user'}, audio: true}) }catch(e2){ return null }
+  const audio = {echoCancellation: true, noiseSuppression: true};
+  let s = null;
+  // Pede o formato nativo do sensor (paisagem, sem recorte); o celular gira a imagem sozinho.
+  // Pedir números em retrato fazia o navegador recortar o quadro, e isso parecia zoom.
+  const tries = [
+    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, resizeMode: 'none', frameRate: {ideal: 30}},
+    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}},
+    {facingMode: 'user'}
+  ];
+  for(const video of tries){
+    try{ s = await navigator.mediaDevices.getUserMedia({video, audio}); break; }catch(e){}
   }
+  if(!s) return null;
+  const v = s.getVideoTracks()[0];
+  try{
+    const caps = v.getCapabilities ? v.getCapabilities() : {};
+    if(caps.zoom) await v.applyConstraints({advanced: [{zoom: caps.zoom.min}]});
+  }catch(e){}
+  return s;
 }
+function showRes(){
+  const v = $('cam');
+  if(!v.videoWidth) return;
+  $('res').textContent = v.videoWidth + '×' + v.videoHeight;
+  $('res').classList.remove('hide');
+  clearTimeout(showRes.t); showRes.t = setTimeout(() => $('res').classList.add('hide'), 4000);
+}
+$('cam').addEventListener('loadedmetadata', showRes);
+$('cam').addEventListener('resize', showRes);
 $('start').onclick = async () => {
   saveScript();
   $('setup').classList.add('hide'); $('stage').classList.remove('hide');
@@ -369,7 +408,8 @@ $('start').onclick = async () => {
   else { $('nocam').classList.remove('hide'); }
   layoutStage();
   $('mic').classList.toggle('hide', cfg.mode !== 'voice');
-  $('mic').textContent = 'ouvindo';
+  // No modo voz o texto já começa a seguir a fala ao abrir; gravar é independente
+  if(cfg.mode === 'voice' && !playing) togglePlay();
 };
 function closeStage(){
   if(recorder) recorder.onstop = null;
@@ -453,6 +493,7 @@ $('rec').onclick = async () => {
   t0 = Date.now(); $('timer').classList.toggle('live', recording);
   clearInterval(tick); tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); $('timer').textContent = String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); }, 250);
   if(!playing) togglePlay();
+  else if(cfg.mode === 'voice' && !recOn) startVoice();
 };
 function stopAll(){
   playing = false; stopVoice(); clearInterval(tick);
@@ -490,6 +531,7 @@ $('save').onclick = async () => {
 $('again').onclick = () => {
   $('done').classList.add('hide'); $('stage').classList.remove('hide');
   $('out').pause(); pos = 0; offset = 0; target = 0; applyOffset(); mark(); $('timer').textContent = '00:00';
+  if(cfg.mode === 'voice') togglePlay();
 };
 
 loadScript();
