@@ -35,7 +35,7 @@ label{display:block;font-size:14px;color:var(--mute);margin:14px 0 6px}
 input[type=range]{width:100%;accent-color:var(--go);height:32px}
 .val{color:var(--ink);float:right}
 .seg{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px}
-.seg button{flex:1;background:none;min-height:40px;border-radius:9px;font-size:15px}
+.seg button{flex:1;background:none;min-height:44px;border-radius:9px;font-size:14px;line-height:1.2;padding:4px 6px}
 .seg button.on{background:var(--ink);color:var(--bg)}
 .small{font-size:14px;color:var(--mute);margin:6px 0 0}
 #go{position:fixed;left:0;right:0;bottom:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:linear-gradient(transparent,var(--bg) 30%)}
@@ -96,7 +96,8 @@ input[type=range]{width:100%;accent-color:var(--go);height:32px}
 
   <label>Rolagem</label>
   <div class="seg" id="mode">
-    <button data-v="voice">Segue a voz</button>
+    <button data-v="voice">Segue as palavras</button>
+    <button data-v="pace">Anda quando falo</button>
     <button data-v="speed">Velocidade fixa</button>
   </div>
   <p class="small" id="modeinfo"></p>
@@ -219,9 +220,11 @@ for(const k of Object.keys(fmt)){
 for(const k of ['countdown', 'quality']){ $(k).value = cfg[k]; $(k).onchange = () => { cfg[k] = $(k).value; store.set('cfg', cfg); }; }
 function renderMode(){
   for(const b of $('mode').children) b.classList.toggle('on', b.dataset.v === cfg.mode);
-  $('modeinfo').textContent = cfg.mode === 'voice'
-    ? (SR ? 'O texto anda conforme você fala e para quando você para. Os botões − e + ajustam a folga.' : 'Este navegador não reconhece fala. Use velocidade fixa.')
-    : 'O texto sobe sozinho na velocidade escolhida. Toque no texto para pausar.';
+  $('modeinfo').textContent = {
+    voice: SR ? 'Reconhece as palavras e acompanha o texto exato. Funciona no computador; no celular Android a gravação ocupa o microfone, e ele passa sozinho para "Anda quando falo".' : 'Este navegador não reconhece fala. Use "Anda quando falo".',
+    pace: 'O texto sobe enquanto você fala e para quando você fica em silêncio. A velocidade vem do controle abaixo; − e + ajustam durante a gravação.',
+    speed: 'O texto sobe sozinho na velocidade escolhida. Toque no texto para pausar.'
+  }[cfg.mode];
 }
 for(const b of $('mode').children) b.onclick = () => { cfg.mode = b.dataset.v; store.set('cfg', cfg); renderMode(); };
 renderMode();
@@ -278,9 +281,10 @@ let target = 0, last = 0;
 function loop(ts){
   const dt = last ? Math.min(.1, (ts - last) / 1000) : 0; last = ts;
   if(playing){
-    if(cfg.mode === 'speed'){
+    const talking = vadTick(ts);
+    if(cfg.mode === 'speed' || (cfg.mode === 'pace' && talking)){
       offset = Math.min(maxOffset(), offset + cfg.speed * dt * (cfg.size / 34));
-    } else {
+    } else if(cfg.mode === 'voice'){
       offset += (target - offset) * Math.min(1, dt * 4);
     }
     applyOffset();
@@ -288,6 +292,37 @@ function loop(ts){
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
+
+/* Detector de fala pelo volume do áudio da gravação (não disputa o microfone) */
+let actx = null, an = null, buf = null, floor = .01, speakUntil = 0, talkMs = 0, lastVad = 0;
+function startVad(){
+  if(!stream || !stream.getAudioTracks().length) return;
+  try{
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    actx.resume && actx.resume();
+    an = actx.createAnalyser(); an.fftSize = 1024; buf = new Float32Array(an.fftSize);
+    actx.createMediaStreamSource(stream).connect(an);
+  }catch(e){ an = null; }
+}
+function vadTick(ts){
+  if(!an) return false;
+  an.getFloatTimeDomainData(buf);
+  let sum = 0; for(let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+  const rms = Math.sqrt(sum / buf.length);
+  // o piso de ruído sobe devagar e desce rápido
+  floor = rms < floor ? floor * .9 + rms * .1 : floor * .998 + rms * .002;
+  if(rms > Math.max(floor * 2.5, .012)) speakUntil = ts + 450;
+  const talking = ts < speakUntil;
+  const dt = lastVad ? ts - lastVad : 0; lastVad = ts;
+  if(talking && playing) talkMs += dt;
+  // modo palavras sem nenhuma palavra reconhecida após ~6 s de fala: passa para "anda quando falo"
+  if(cfg.mode === 'voice' && playing && !gotAny && talkMs > 6000){
+    stopVoice(); cfg.mode = 'pace'; mark();
+    $('mic').textContent = 'sem palavras no celular · andando com a fala'; $('mic').classList.remove('hide');
+  }
+  if(cfg.mode === 'pace'){ $('mic').classList.toggle('live', talking); }
+  return talking;
+}
 
 function voiceTarget(){
   const el = wordEls[Math.min(pos, wordEls.length - 1)];
@@ -343,9 +378,10 @@ function go(){
 }
 function stopVoice(){ recOn = false; if(rec){ try{ rec.stop() }catch(e){} } $('mic').classList.remove('live'); }
 function voiceFail(why){
-  $('mic').textContent = 'voz indisponível' + (why ? ' (' + why + ')' : '') + ' · velocidade fixa';
+  const p = !!an;
+  $('mic').textContent = 'voz indisponível' + (why ? ' (' + why + ')' : '') + (p ? ' · andando com a fala' : ' · velocidade fixa');
   $('mic').classList.remove('hide');
-  cfg.mode = 'speed'; mark();
+  cfg.mode = p ? 'pace' : 'speed'; mark();
 }
 const same = (a, b) => a === b || (a.length > 3 && b.length > 3 && (a.startsWith(b.slice(0, 4)) && b.startsWith(a.slice(0, 4))));
 function follow(tail){
@@ -413,14 +449,17 @@ $('start').onclick = async () => {
   if(stream){ $('cam').srcObject = stream; $('nocam').classList.add('hide'); $('rec').disabled = false; try{ await $('cam').play() }catch(e){} }
   else { $('nocam').classList.remove('hide'); }
   layoutStage();
-  $('mic').classList.toggle('hide', cfg.mode !== 'voice');
-  // No modo voz o texto já começa a seguir a fala ao abrir; gravar é independente
-  if(cfg.mode === 'voice' && !playing) togglePlay();
+  startVad(); talkMs = 0;
+  $('mic').classList.toggle('hide', cfg.mode === 'speed');
+  if(cfg.mode === 'pace') $('mic').textContent = 'anda quando você fala';
+  // Nos modos de voz o texto já começa a seguir a fala ao abrir; gravar é independente
+  if(cfg.mode !== 'speed' && !playing) togglePlay();
 };
 function closeStage(){
   if(recorder) recorder.onstop = null;
   stopAll();
   if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  an = null;
   try{ if(document.fullscreenElement) document.exitFullscreen() }catch(e){}
   try{ wakeLock && wakeLock.release() }catch(e){}
   $('stage').classList.add('hide'); $('setup').classList.remove('hide');
@@ -562,7 +601,7 @@ $('save').onclick = async () => {
 $('again').onclick = () => {
   $('done').classList.add('hide'); $('stage').classList.remove('hide');
   $('out').pause(); pos = 0; offset = 0; target = 0; applyOffset(); mark(); $('timer').textContent = '00:00';
-  if(cfg.mode === 'voice') togglePlay();
+  if(cfg.mode !== 'speed') togglePlay();
 };
 
 loadScript();
