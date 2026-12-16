@@ -103,8 +103,14 @@ input[type=range]{width:100%;accent-color:var(--go);height:32px}
     <div><label for="countdown">Contagem antes de gravar</label>
       <select id="countdown"><option value="0">Sem contagem</option><option value="3">3 segundos</option><option value="5">5 segundos</option></select></div>
     <div><label for="quality">Qualidade</label>
-      <select id="quality"><option value="720">720p (mais leve)</option><option value="1080">1080p</option></select></div>
+      <select id="quality"><option value="720">720p (mais leve)</option><option value="1080">1080p (Full HD)</option><option value="2160">4K, se a câmera aceitar</option></select></div>
+    <div><label for="fps">Quadros por segundo</label>
+      <select id="fps"><option value="30">30 fps</option><option value="60">60 fps, se a câmera aceitar</option></select></div>
+    <div><label for="bitrate">Taxa de bits do vídeo</label>
+      <select id="bitrate"><option value="0">Padrão</option><option value="1">Alta</option><option value="2">Máxima (arquivo grande)</option></select></div>
   </div>
+  <label for="audioMode">Tratamento do áudio</label>
+  <select id="audioMode"><option value="raw">Limpo, sem filtros (recomendado, ainda mais com microfone externo)</option><option value="voice">Com redução de ruído (microfone do celular em lugar barulhento)</option></select>
   <label for="micSel">Microfone</label>
   <select id="micSel"><option value="">Padrão do celular</option></select>
   <p class="small">Com microfone sem fio (como o receptor USB-C), conecte antes de abrir a câmera. Se ele não aparecer na lista, abra a câmera uma vez e volte.</p>
@@ -201,13 +207,13 @@ $('del').onclick = () => {
 };
 
 /* ---------- Ajustes ---------- */
-const cfg = Object.assign({mic: '', size: 34, speed: 45, margin: 7, height: 40, guidePos: 30, shade: 55, countdown: '3', quality: '720'}, store.get('cfg', {}));
+const cfg = Object.assign({mic: '', size: 34, speed: 45, margin: 7, height: 40, guidePos: 30, shade: 55, countdown: '3', quality: '1080', fps: '30', bitrate: '1', audioMode: 'raw'}, store.get('cfg', {}));
 const fmt = {size: v => v + ' px', speed: v => v, margin: v => v + '%', height: v => v + '% da tela', guidePos: v => v + '%', shade: v => v + '%'};
 for(const k of Object.keys(fmt)){
   const el = $(k); el.value = cfg[k]; $(k + 'V').textContent = fmt[k](cfg[k]);
   el.oninput = () => { cfg[k] = +el.value; $(k + 'V').textContent = fmt[k](cfg[k]); store.set('cfg', cfg); };
 }
-for(const k of ['countdown', 'quality']){ $(k).value = cfg[k]; $(k).onchange = () => { cfg[k] = $(k).value; store.set('cfg', cfg); }; }
+for(const k of ['countdown', 'quality', 'fps', 'bitrate', 'audioMode']){ $(k).value = cfg[k]; $(k).onchange = () => { cfg[k] = $(k).value; store.set('cfg', cfg); }; }
 const inFrame = (() => { try{ return window.self !== window.top }catch(e){ return true } })();
 if(inFrame || !navigator.mediaDevices || !window.isSecureContext){
   $('warn').textContent = 'Dentro do app do Claude a câmera e o microfone ficam bloqueados. Aqui dá para escrever roteiros e ensaiar com velocidade fixa. Para gravar, abra o link do teleprompter no Safari ou no Chrome.';
@@ -305,14 +311,15 @@ async function openCam(){
   const h = +cfg.quality, w = Math.round(h * 16 / 9);
   // Sem os filtros de voz do navegador (cancelamento de eco, redução de ruído e ganho automático):
   // eles cortam o som em trechos e deixam o áudio picotado, ainda mais com microfone externo.
-  const audio = {echoCancellation: false, noiseSuppression: false, autoGainControl: false, sampleRate: {ideal: 48000}};
+  const clean = cfg.audioMode !== 'voice';
+  const audio = {echoCancellation: !clean, noiseSuppression: !clean, autoGainControl: !clean, sampleRate: {ideal: 48000}};
   if(cfg.mic) audio.deviceId = {exact: cfg.mic};
   let s = null;
   // Pede o formato nativo do sensor (paisagem, sem recorte); o celular gira a imagem sozinho.
   // Pedir números em retrato fazia o navegador recortar o quadro, e isso parecia zoom.
   const tries = [
-    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, resizeMode: 'none', frameRate: {ideal: 30}},
-    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}},
+    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, resizeMode: 'none', frameRate: {ideal: +cfg.fps}},
+    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, frameRate: {ideal: +cfg.fps}},
     {facingMode: 'user'}
   ];
   for(const video of tries){
@@ -332,7 +339,9 @@ async function openCam(){
 function showRes(){
   const v = $('cam');
   if(!v.videoWidth) return;
-  $('res').textContent = v.videoWidth + '×' + v.videoHeight;
+  let fps = '';
+  try{ const st = stream.getVideoTracks()[0].getSettings(); if(st.frameRate) fps = ' · ' + Math.round(st.frameRate) + ' fps'; }catch(e){}
+  $('res').textContent = v.videoWidth + '×' + v.videoHeight + fps;
   $('res').classList.remove('hide');
   clearTimeout(showRes.t); showRes.t = setTimeout(() => $('res').classList.add('hide'), 4000);
 }
@@ -413,7 +422,7 @@ $('rec').onclick = async () => {
     else {
       chunks = [];
       try{
-        recorder = new MediaRecorder(stream, mime ? {mimeType: mime, videoBitsPerSecond: cfg.quality === '1080' ? 8e6 : 5e6, audioBitsPerSecond: 192000} : undefined);
+        recorder = new MediaRecorder(stream, mime ? {mimeType: mime, videoBitsPerSecond: videoBits(), audioBitsPerSecond: 192000} : undefined);
         recorder.ondataavailable = e => { if(e.data && e.data.size) chunks.push(e.data); };
         recorder.onstop = showResult;
         recorder.start(1000);
@@ -458,6 +467,14 @@ async function fixFile(raw){
   conv.onProgress = p => { $('outinfo').textContent = 'Ajustando o arquivo… ' + Math.round(p * 100) + '%'; };
   await conv.execute();
   return new Blob([output.target.buffer], {type: isMp4 ? 'video/mp4' : 'video/webm'});
+}
+// Mbps por resolução real da câmera e nível escolhido; 60 fps ganha 50% a mais
+function videoBits(){
+  const v = $('cam'), px = Math.max(v.videoWidth, v.videoHeight) || Math.round(+cfg.quality * 16 / 9);
+  const table = px >= 3000 ? [30, 45, 70] : px >= 1700 ? [12, 20, 30] : [6, 10, 16];
+  let mbps = table[+cfg.bitrate || 0];
+  try{ const st = stream.getVideoTracks()[0].getSettings(); if(st.frameRate > 45) mbps *= 1.5; }catch(e){}
+  return Math.round(mbps * 1e6);
 }
 async function showResult(){
   const type = (recorder && recorder.mimeType) || mime || 'video/mp4';
