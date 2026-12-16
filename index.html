@@ -318,6 +318,7 @@ async function openCam(){
   // Pede o formato nativo do sensor (paisagem, sem recorte); o celular gira a imagem sozinho.
   // Pedir números em retrato fazia o navegador recortar o quadro, e isso parecia zoom.
   const tries = [
+    {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, resizeMode: 'none', frameRate: {ideal: +cfg.fps, min: +cfg.fps}},
     {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, resizeMode: 'none', frameRate: {ideal: +cfg.fps}},
     {facingMode: 'user', width: {ideal: w}, height: {ideal: h}, frameRate: {ideal: +cfg.fps}},
     {facingMode: 'user'}
@@ -454,7 +455,9 @@ function setOut(blob, note){
 // O gravador do navegador entrega o arquivo em pedaços e o cabeçalho fica com a duração errada
 // (a galeria mostra poucos segundos). Aqui o arquivo é remontado, sem perder qualidade, com o cabeçalho certo.
 const MB_URL = 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs';
-async function fixFile(raw){
+// cfr = true: recodifica o vídeo com taxa de quadros fixa (sem buracos), alinhando áudio e vídeo no mesmo início.
+// cfr = false: só remonta o arquivo (rápido), mantendo os quadros como o navegador gravou.
+async function fixFile(raw, cfr){
   const M = await import(MB_URL);
   const isMp4 = raw.type.includes('mp4');
   const input = new M.Input({source: new M.BlobSource(raw), formats: M.ALL_FORMATS});
@@ -462,9 +465,24 @@ async function fixFile(raw){
     format: isMp4 ? new M.Mp4OutputFormat({fastStart: 'in-memory'}) : new M.WebMOutputFormat(),
     target: new M.BufferTarget()
   });
-  const conv = await M.Conversion.init({input, output});
+  const opts = {input, output};
+  // começa os dois no mesmo instante: o mais tardio entre o primeiro quadro e a primeira amostra de áudio
+  const vt = await input.getPrimaryVideoTrack(), at = await input.getPrimaryAudioTrack();
+  if(vt && at){
+    const s = Math.max(await vt.getFirstTimestamp(), await at.getFirstTimestamp(), 0);
+    if(s > 0) opts.trim = {start: s};
+  }
+  if(cfr && vt){
+    const fps = +cfg.fps || 30;
+    const codecs = isMp4 ? ['avc', 'hevc', 'vp9', 'av1'] : ['vp9', 'vp8', 'av1'];
+    const codec = await M.getFirstEncodableVideoCodec(codecs, {width: vt.displayWidth, height: vt.displayHeight, bitrate: videoBits()});
+    if(!codec) throw new Error('sem codificador de vídeo');
+    opts.video = {frameRate: fps, codec, bitrate: videoBits(), forceTranscode: true};
+  }
+  const conv = await M.Conversion.init(opts);
   if(!conv.isValid) throw new Error('conversão inválida');
-  conv.onProgress = p => { $('outinfo').textContent = 'Ajustando o arquivo… ' + Math.round(p * 100) + '%'; };
+  const label = cfr ? 'Fixando a taxa de quadros… ' : 'Ajustando o arquivo… ';
+  conv.onProgress = p => { $('outinfo').textContent = label + Math.round(p * 100) + '%'; };
   await conv.execute();
   return new Blob([output.target.buffer], {type: isMp4 ? 'video/mp4' : 'video/webm'});
 }
@@ -482,8 +500,12 @@ async function showResult(){
   $('stage').classList.add('hide'); $('done').classList.remove('hide');
   $('save').disabled = true; $('save').textContent = 'Ajustando…';
   $('outinfo').textContent = 'Ajustando o arquivo…';
-  try{ setOut(await fixFile(raw)); }
-  catch(e){ console.warn(e); setOut(raw, 'sem ajuste de duração'); }
+  try{ setOut(await fixFile(raw, true), (+cfg.fps || 30) + ' fps fixos'); }
+  catch(e){
+    console.warn(e);
+    try{ setOut(await fixFile(raw, false), 'taxa de quadros variável'); }
+    catch(e2){ console.warn(e2); setOut(raw, 'sem ajuste de duração'); }
+  }
   $('save').disabled = false; $('save').textContent = 'Salvar vídeo';
 }
 const fileName = () => {
