@@ -309,12 +309,17 @@ function startVoice(){
     for(let i = e.resultIndex; i < e.results.length; i++) txt += ' ' + e.results[i][0].transcript;
     const got = txt.split(/\s+/).map(norm).filter(Boolean);
     if(!got.length) return;
-    errs = 0;
+    errs = 0; gotAny = true;
     $('heard').textContent = txt.trim().split(/\s+/).slice(-5).join(' ');
     $('heard').classList.remove('hide');
     follow(got.slice(-8));
   };
-  rec.onstart = () => { $('mic').classList.add('live'); $('mic').textContent = 'ouvindo'; };
+  rec.onstart = () => {
+    $('mic').classList.add('live'); $('mic').textContent = 'ouvindo' + (lastStartTrack ? '' : ' (mic)');
+    clearTimeout(silentT);
+    // se usando a faixa da câmera nada chega em 8 s, tenta o microfone direto
+    if(lastStartTrack && !gotAny) silentT = setTimeout(() => { if(recOn && !gotAny){ useTrack = false; try{ rec.abort() }catch(e){} } }, 8000);
+  };
   rec.onerror = e => {
     errs++;
     $('mic').textContent = 'voz: ' + e.error;
@@ -325,14 +330,15 @@ function startVoice(){
   $('mic').classList.remove('hide'); $('mic').textContent = 'ligando a voz…';
   errs = 0; go();
 }
-let useTrack = true, errs = 0;
+let useTrack = true, errs = 0, lastStartTrack = false, gotAny = false, silentT = null;
 function go(){
   if(!recOn) return;
   // Chrome novo aceita a faixa de áudio da câmera, assim gravação e voz usam o mesmo microfone
   const tr = stream && stream.getAudioTracks()[0];
   if(useTrack && tr && tr.readyState === 'live'){
-    try{ rec.start(tr); return; }catch(e){ useTrack = false; }
+    try{ rec.start(tr); lastStartTrack = true; return; }catch(e){ useTrack = false; }
   }
+  lastStartTrack = false;
   try{ rec.start() }catch(e){ if(e.name !== 'InvalidStateError'){ recOn = false; voiceFail(e.name); } }
 }
 function stopVoice(){ recOn = false; if(rec){ try{ rec.stop() }catch(e){} } $('mic').classList.remove('live'); }
@@ -504,15 +510,40 @@ function stopAll(){
 function stopRecording(){ stopAll(); }
 
 let outBlob = null, outUrl = '';
-function showResult(){
-  const type = (recorder && recorder.mimeType) || mime || 'video/mp4';
-  outBlob = new Blob(chunks, {type: type.split(';')[0]});
+function setOut(blob, note){
+  outBlob = blob;
   if(outUrl) URL.revokeObjectURL(outUrl);
   outUrl = URL.createObjectURL(outBlob);
   $('out').src = outUrl;
   const mb = (outBlob.size / 1048576).toFixed(1).replace('.', ',');
-  $('outinfo').textContent = 'Vídeo ' + (type.includes('mp4') ? 'MP4' : 'WebM') + ' · ' + mb + ' MB · ' + $('timer').textContent;
+  $('outinfo').textContent = 'Vídeo ' + (outBlob.type.includes('mp4') ? 'MP4' : 'WebM') + ' · ' + mb + ' MB · ' + $('timer').textContent + (note ? ' · ' + note : '');
+}
+// O gravador do navegador entrega o arquivo em pedaços e o cabeçalho fica com a duração errada
+// (a galeria mostra poucos segundos). Aqui o arquivo é remontado, sem perder qualidade, com o cabeçalho certo.
+const MB_URL = 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs';
+async function fixFile(raw){
+  const M = await import(MB_URL);
+  const isMp4 = raw.type.includes('mp4');
+  const input = new M.Input({source: new M.BlobSource(raw), formats: M.ALL_FORMATS});
+  const output = new M.Output({
+    format: isMp4 ? new M.Mp4OutputFormat({fastStart: 'in-memory'}) : new M.WebMOutputFormat(),
+    target: new M.BufferTarget()
+  });
+  const conv = await M.Conversion.init({input, output});
+  if(!conv.isValid) throw new Error('conversão inválida');
+  conv.onProgress = p => { $('outinfo').textContent = 'Ajustando o arquivo… ' + Math.round(p * 100) + '%'; };
+  await conv.execute();
+  return new Blob([output.target.buffer], {type: isMp4 ? 'video/mp4' : 'video/webm'});
+}
+async function showResult(){
+  const type = (recorder && recorder.mimeType) || mime || 'video/mp4';
+  const raw = new Blob(chunks, {type: type.split(';')[0]});
   $('stage').classList.add('hide'); $('done').classList.remove('hide');
+  $('save').disabled = true; $('save').textContent = 'Ajustando…';
+  $('outinfo').textContent = 'Ajustando o arquivo…';
+  try{ setOut(await fixFile(raw)); }
+  catch(e){ console.warn(e); setOut(raw, 'sem ajuste de duração'); }
+  $('save').disabled = false; $('save').textContent = 'Salvar vídeo';
 }
 const fileName = () => {
   const d = new Date(), p = n => String(n).padStart(2, '0');
